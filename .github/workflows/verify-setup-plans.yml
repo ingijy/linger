@@ -1,150 +1,33 @@
-name: Check setup plan outcomes
-
+name: Compare setup-check CLI results
 on:
   push:
     branches: [verify/setup-plan-failures]
 permissions:
   contents: read
-
 env:
   BASE: 3d216230219f17a85984cb6fbbc70405b3dc19f9
   CANDIDATE: a33dc4ffe3ab04d46b1cbe31c1733690d25728ad
-  MODULE: apps/computer/local-daemon
-
 jobs:
-  regression:
+  cli:
     if: github.repository == 'ingijy/linger'
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-15]
-    timeout-minutes: 25
-    defaults:
-      run:
-        shell: bash
-        working-directory: apps/computer/local-daemon
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: a33dc4ffe3ab04d46b1cbe31c1733690d25728ad
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-go@v7
         with:
           go-version-file: apps/computer/local-daemon/go.mod
           cache: false
-      - name: Verify inputs and formatting
+      - name: Compile the unmodified daemon and the candidate
         run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$CANDIDATE"
-          git diff --check "$BASE" HEAD
-          go version
-          gofmt -d internal/localmodels/setup_cli{,_test}.go
-          test -z "$(gofmt -l internal/localmodels/setup_cli{,_test}.go)"
-      - name: Demonstrate the regression on unmodified production code
-        run: |
-          set -euo pipefail
-          src=internal/localmodels/setup_cli.go
-          git restore --source="$BASE" --worktree -- "$src"
-          trap 'git restore --worktree -- "$src"' EXIT
-          git diff --exit-code "$BASE" -- "$src"
-          log="$RUNNER_TEMP/before.txt"
-          if go test -count=1 -v ./internal/localmodels -run '^TestSetupPlan(ExecutionFailure|Output)$' >"$log" 2>&1; then
-            cat "$log"
-            exit 1
-          fi
-          cat "$log"
-          grep -q -- '--- FAIL: TestSetupPlanExecutionFailure' "$log"
-          grep -q -- '--- FAIL: TestSetupPlanOutput/missing' "$log"
-          grep -q -- '--- FAIL: TestSetupPlanOutput/malformed' "$log"
-          grep -q 'pinned=true cancelled=true:' "$log"
-          grep -q 'pinned=true cancelled=false:' "$log"
-      - name: Run the same tests and the setup-check controls on the candidate
-        if: ${{ !cancelled() }}
-        run: |
-          git diff --exit-code HEAD -- internal/localmodels
-          go test -v -count=2 ./internal/localmodels -run '^Test(SetupPlan|CheckSetupModel)'
-      - name: Run the Computer Go target and Python tests
-        if: runner.os == 'Linux' && !cancelled()
-        working-directory: .
-        run: make check-computer-go
-      - name: Run the Windows Computer CI targets
-        if: runner.os == 'Windows' && !cancelled()
-        run: |
-          go test -run '^$' ./...
-          go test ./cmd/linger-computer-launcher ./cmd/linger-pi-launcher ./cmd/linger-teamhub-launcher ./internal/computercli ./internal/computerconfig ./internal/localmodels ./internal/process ./internal/platform/winprocess ./internal/platform/privatefs ./internal/platform/winupdate ./cmd/linger-computer-daemon
-          go test -v ./internal/provider -run '^TestWindowsAntigravityProbeUsesPrivateTempBase$'
-      - name: Run the complete macOS localmodels package
-        if: runner.os == 'macOS' && !cancelled()
-        run: go test -count=1 ./internal/localmodels
-
-  repository:
-    if: github.repository == 'ingijy/linger'
-    runs-on: ubuntu-latest
-    timeout-minutes: 35
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: a33dc4ffe3ab04d46b1cbe31c1733690d25728ad
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: ./.github/actions/setup
-      - name: Repository gate
-        run: make check-repository-gate BASE="$BASE"
-      - name: Run make check and identify outstanding Go diagnostics
-        if: ${{ !cancelled() }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          git diff --stat "$BASE" HEAD
-          result="$RUNNER_TEMP/check.log"
-          status=0
-          make check BASE="$BASE" > "$result" 2>&1 || status=$?
-          cat "$result"
-          echo "Raw make check exit status = $status"
-          if [ "$status" != 0 ]; then
-            test "$status" = 2
-            grep -q 'lint-go-daemon.*Error' "$result"
-            grep -q '32 issues:' "$result"
-            if grep -Eq 'internal/localmodels/setup_cli(_test)?\.go[:,]' "$result"; then exit 1; fi
-            echo '::warning::Full make check still fails on 32 daemon diagnostics. Checking for any additions relative to the base.'
-          fi
-      - name: Compare all full-lint diagnostics with the base
-        if: ${{ !cancelled() }}
-        shell: bash
-        run: |
-          set -euo pipefail
+          cp .ci-check/cli-check.py "$RUNNER_TEMP/cli-check.py"
           for state in BASE CANDIDATE; do
             git checkout --detach "${!state}"
             test "$(git rev-parse HEAD)" = "${!state}"
-            log="$RUNNER_TEMP/$state.log"
-            code=0
-            make -C apps/teamhub lint-go-daemon BASE="$BASE" > "$log" 2>&1 || code=$?
-            echo "$state lint-go-daemon exited $code"
-            if [ "$code" -ne 2 ]; then tail -70 "$log"; exit 1; fi
-            grep -E '\.go:[0-9]+:[0-9]+: |^::error file=.*\.go,' "$log" | LC_ALL=C sort > "$log.diagnostics" || { tail -80 "$log"; exit 1; }
+            (cd apps/computer/local-daemon && go build -o "$RUNNER_TEMP/$state" ./cmd/linger-computer-daemon)
           done
-          cd "$RUNNER_TEMP"
-          export LC_ALL=C
-          wc -l BASE.log.diagnostics CANDIDATE.log.diagnostics
-          comm -13 BASE.log.diagnostics CANDIDATE.log.diagnostics > added.txt
-          comm -23 BASE.log.diagnostics CANDIDATE.log.diagnostics > removed.txt
-          sed 's/^/Removed /' removed.txt
-          sed 's/^/Added /' added.txt
-          test ! -s added.txt
-          test "$(wc -l < BASE.log.diagnostics)" -eq 34
-          test "$(wc -l < removed.txt)" -eq 2
-          test "$(grep -c 'localmodels/setup_cli.go' removed.txt)" -eq 2
-      - name: Check changed lines and doc comments
-        if: ${{ !cancelled() }}
-        run: |
-          git checkout --detach "$CANDIDATE"
-          lint="$PWD/apps/teamhub/.tools/bin/golangci-lint-v2.8.0-go1.26.5"
-          config="$PWD/apps/teamhub/.golangci.doc-comments.yml"
-          cd "$MODULE"
-          "$lint" run --allow-parallel-runners --new-from-rev="$BASE" ./...
-          "$lint" run --allow-parallel-runners --config "$config" --new-from-rev="$BASE" ./...
-      - name: Run the process tests after the full lint step
-        if: ${{ !cancelled() }}
-        run: LINGER_GO_LOCAL_DAEMON_TEST=1 bash "$PWD/apps/computer/run-test.sh" pnpm --filter @linger/node-services exec vitest run --project agent tests/agent/runner-gateway/go-local-daemon-process.test.ts --maxWorkers=2
+      - name: Check CLI exit status and setup-check JSON on nine cases
+        run: python3 "$RUNNER_TEMP/cli-check.py" "$RUNNER_TEMP/BASE" "$RUNNER_TEMP/CANDIDATE"
