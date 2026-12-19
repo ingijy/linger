@@ -388,6 +388,54 @@ test("taxonomy never misclassifies passing trials and classifies all 8 failure b
   assert.equal(top.rankedCategories.length, 8);
 });
 
+test("3-OS scoring keeps failed runners in the pool and blocks GO", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "linger-3os-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const input = (platform, passed, rounds) => {
+    const file = path.join(dir, `${platform}.json`);
+    const caseStats = [{ caseId: "A", tier: "E3", passed, rounds }];
+    const gate = evaluateV5Gates(caseStats, { mode: "small" });
+    fs.writeFileSync(
+      file,
+      JSON.stringify({ schemaVersion: "cua-v5-report/v1", caseStats, gate }),
+    );
+    return `${platform}:small-model:${file}`;
+  };
+  const win = input("windows", 34, 35);
+  const linux = input("linux", 40, 40);
+  const mac = input("macos", 80, 80);
+  const summary = (flag) =>
+    aggregateReports(
+      parseSummarizeArgs([flag, win, "--input", linux, "--input", mac]),
+    );
+  const pooled = summary("--input");
+  assert.equal(pooled.gate.passed, true);
+  assert.equal(pooled.gate.dev.passed, 154);
+  assert.equal(pooled.gate.dev.rounds, 155);
+
+  const run = summary("--failed-input");
+  assert.equal(run.gate.passed, false);
+  assert.deepEqual(run.gate.dev, pooled.gate.dev);
+  assert.equal(run.rows.length, 3);
+  assert.equal(run.rows[0].runnerFailed, true);
+  assert.equal(run.rows[0].status, "RUNNER_FAILED");
+  assert.match(run.gate.reasons[0], /windows:small-model.*Wilson/);
+
+  const lateFailure = aggregateReports(
+    parseSummarizeArgs(["--failed-input", mac]),
+  );
+  assert.equal(lateFailure.gate.passed, false);
+  assert.equal(lateFailure.gate.dev.passed, 80);
+  assert.deepEqual(lateFailure.gate.reasons, [
+    "Runner failed on macos:small-model",
+  ]);
+  const overlay = `${win}+${path.join(dir, "windows.json")}`;
+  assert.throws(
+    () => aggregateReports(parseSummarizeArgs(["--failed-input", overlay])),
+    /one non-dry-run V5 report/,
+  );
+});
+
 test("OS-scoped tool guides, shell guards, JSON node-services trace parsing, and 3-OS gates hold", async () => {
   const winGuides = await loadRepoToolGuides("windows");
   const linuxGuides = await loadRepoToolGuides("linux");
