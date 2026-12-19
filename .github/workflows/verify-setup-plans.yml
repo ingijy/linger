@@ -1,95 +1,33 @@
-name: Verify setup checks and in-flight cancellation
-
+name: Check Computer release preparation and opt-in compatibility
 on:
   push:
     branches: [verify/setup-plan-failures]
 permissions:
   contents: read
-
-env:
-  BASE: 3d216230219f17a85984cb6fbbc70405b3dc19f9
-  CANDIDATE: a33dc4ffe3ab04d46b1cbe31c1733690d25728ad
-  MODULE: apps/computer/local-daemon
-
 jobs:
-  regression:
+  packaging:
     if: github.repository == 'ingijy/linger'
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-15]
+    runs-on: ubuntu-latest
     timeout-minutes: 25
-    defaults:
-      run:
-        shell: bash
-        working-directory: apps/computer/local-daemon
     steps:
       - uses: actions/checkout@v7
         with:
-
+          ref: a33dc4ffe3ab04d46b1cbe31c1733690d25728ad
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-go@v7
+      - uses: ./.github/actions/setup
+      - name: Check release preparation
+        run: |
+          test "$(git rev-parse HEAD)" = "a33dc4ffe3ab04d46b1cbe31c1733690d25728ad"
+          make check-computer-release
+      - uses: ./.github/actions/native-runtimes
+        id: codex
         with:
-          go-version-file: apps/computer/local-daemon/go.mod
-          cache: false
-      - name: Isolate the additional integration test
+          codex: '0.179.0'
+      - name: Exercise the skipped compatibility test against its loopback stub
+        env:
+          LINGER_CODEX_COMPAT_EXECUTABLE: ${{ steps.codex.outputs.codex-executable }}
         run: |
-          cp "$GITHUB_WORKSPACE/.ci-check/inflight_test.go" "$RUNNER_TEMP/inflight_test.go"
-          git checkout --detach "$CANDIDATE"
-      - name: Verify inputs and formatting
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$CANDIDATE"
-          git diff --check "$BASE" HEAD
-          go version
-          gofmt -d internal/localmodels/setup_cli{,_test}.go
-          test -z "$(gofmt -l internal/localmodels/setup_cli{,_test}.go)"
-      - name: Demonstrate the regression on unmodified production code
-        run: |
-          set -euo pipefail
-          src=internal/localmodels/setup_cli.go
-          git restore --source="$BASE" --worktree -- "$src"
-          trap 'git restore --worktree -- "$src"' EXIT
-          git diff --exit-code "$BASE" -- "$src"
-          log="$RUNNER_TEMP/before.txt"
-          if go test -count=1 -v ./internal/localmodels -run '^TestSetupPlan(ExecutionFailure|Output)$' >"$log" 2>&1; then
-            cat "$log"
-            exit 1
-          fi
-          cat "$log"
-          grep -q -- '--- FAIL: TestSetupPlanExecutionFailure' "$log"
-          grep -q -- '--- FAIL: TestSetupPlanOutput/missing' "$log"
-          grep -q -- '--- FAIL: TestSetupPlanOutput/malformed' "$log"
-          grep -q 'pinned=true cancelled=true:' "$log"
-          grep -q 'pinned=true cancelled=false:' "$log"
-      - name: Run the same tests and the setup-check controls on the candidate
-        if: ${{ !cancelled() }}
-        run: |
-          git diff --exit-code HEAD -- internal/localmodels
-          go test -v -count=2 ./internal/localmodels -run '^Test(SetupPlan|CheckSetupModel)'
-      - name: Cancel a real child during the first plan and each retry path
-        run: |
-          set -euo pipefail
-          cp "$RUNNER_TEMP/inflight_test.go" internal/localmodels/verification_inflight_test.go
-          src=internal/localmodels/setup_cli.go
-          git restore --source="$BASE" --worktree -- "$src"
-          git diff --exit-code "$BASE" -- "$src"
-          log="$RUNNER_TEMP/inflight-log.txt"
-          if go test -count=1 -v ./internal/localmodels -run '^TestSetupCheckInFlightCancellation$' > "$log" 2>&1; then
-            cat "$log"
-            exit 1
-          fi
-          cat "$log"
-          for mode in first quant capacity; do
-            grep -q "running stage=$mode " "$log"
-            grep -q -- "--- FAIL: TestSetupCheckInFlightCancellation/$mode" "$log"
-          done
-          test "$(grep -c 'planner did not report cancellation' "$log")" -eq 3
-          git restore --worktree -- "$src"
-          git diff --exit-code HEAD -- "$src"
-          go test -count=3 -v ./internal/localmodels -run '^TestSetupCheckInFlightCancellation$'
-      - name: Check cancellation under the Go race detector on Linux
-        if: runner.os == 'Linux'
-        run: go test -race -count=1 -v ./internal/localmodels -run '^TestSetupCheckInFlightCancellation$'
+          test -x "$LINGER_CODEX_COMPAT_EXECUTABLE"
+          "$LINGER_CODEX_COMPAT_EXECUTABLE" --version
+          pnpm --filter @linger/computer exec vitest run --config vitest.config.ts tests/codex-native-compat.test.ts
