@@ -1,4 +1,4 @@
-name: Compare daemon lint and finish computer tests
+name: Check the optional native Codex test
 
 on:
   push:
@@ -9,60 +9,12 @@ permissions:
 
 env:
   BASE: 3d216230219f17a85984cb6fbbc70405b3dc19f9
-  CANDIDATE: 7a0d553df64e059529077490bfc95988f96b1e4b
 
 jobs:
-  lint-delta:
+  native-compat:
     if: github.repository == 'ingijy/linger'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: 7a0d553df64e059529077490bfc95988f96b1e4b
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: apps/teamhub/go.mod
-          cache: false
-      - name: Verify the scope and reproduce both full daemon lint results
-        shell: bash
-        run: |
-          set -euo pipefail
-          git diff --stat "$BASE" "$CANDIDATE"
-          git diff --exit-code "$BASE" "$CANDIDATE" -- . ':(exclude)apps/computer/benchmarks/real-app-eval/**'
-          for state in BASE CANDIDATE; do
-            git checkout --detach "${!state}"
-            test "$(git rev-parse HEAD)" = "${!state}"
-            go version
-            result="$RUNNER_TEMP/$state.log"
-            status=0
-            make -C apps/teamhub lint-go-daemon BASE="$BASE" >"$result" 2>&1 || status=$?
-            echo "$state lint-go-daemon exited $status"
-            if [ "$status" -ne 2 ]; then tail -80 "$result"; exit 1; fi
-            echo "$state diagnostics"
-            grep -E '\.go:[0-9]+:[0-9]+: |^::error file=.*\.go,' "$result" | LC_ALL=C sort > "$result.diagnostics" || { tail -80 "$result"; exit 1; }
-            sed 's/^/lint | /' "$result.diagnostics"
-            test "$(wc -l < "$result.diagnostics")" -eq 34
-          done
-          diff -u "$RUNNER_TEMP/BASE.log.diagnostics" "$RUNNER_TEMP/CANDIDATE.log.diagnostics"
-          echo "Both full lint runs failed with the same 34 diagnostics. No additions or removals."
-      - name: Check changed lines with the pinned linter and the doc-comment config
-        if: ${{ !cancelled() }}
-        shell: bash
-        run: |
-          git checkout --detach "$CANDIDATE"
-          lint="$PWD/apps/teamhub/.tools/bin/golangci-lint-v2.8.0-go1.26.5"
-          config="$PWD/apps/teamhub/.golangci.doc-comments.yml"
-          cd apps/computer/local-daemon
-          "$lint" run --allow-parallel-runners --new-from-rev="$BASE" ./...
-          "$lint" run --allow-parallel-runners --config "$config" --new-from-rev="$BASE" ./...
-
-  remaining-checks:
-    if: github.repository == 'ingijy/linger'
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
         with:
@@ -70,9 +22,14 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - uses: ./.github/actions/setup
-      - name: Go daemon and Python checks from check-computer
-        run: make check-computer-go
-      - name: Node services process test from check-computer
-        if: ${{ !cancelled() }}
+      - uses: ./.github/actions/native-runtimes
+        id: codex
+        with:
+          codex: latest
+      - name: Exercise the normally skipped test against the loopback stub
+        env:
+          LINGER_CODEX_COMPAT_EXECUTABLE: ${{ steps.codex.outputs.codex-executable }}
         run: |
-          LINGER_GO_LOCAL_DAEMON_TEST=1 bash "$PWD/apps/computer/run-test.sh" pnpm --filter @linger/node-services exec vitest run --project agent tests/agent/runner-gateway/go-local-daemon-process.test.ts --maxWorkers=2
+          test -x "$LINGER_CODEX_COMPAT_EXECUTABLE"
+          "$LINGER_CODEX_COMPAT_EXECUTABLE" --version
+          pnpm --filter @linger/computer exec vitest run --config vitest.config.ts tests/codex-native-compat.test.ts
