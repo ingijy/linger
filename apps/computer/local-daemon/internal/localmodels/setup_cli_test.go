@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -125,6 +126,77 @@ func TestCheckSetupModelPassesRefusalAndDiskShortfall(t *testing.T) {
 	}
 	if _, statErr := os.Stat(filepath.Join(filepath.Dir(fake.tool.StateDirectory), "operation.sqlite")); !os.IsNotExist(statErr) {
 		t.Fatal("setup check created operation.sqlite")
+	}
+}
+
+func TestSetupPlanExecutionFailure(t *testing.T) {
+	const modelID = "qwen3-4b:Q4_K_M"
+	fake := newFakeTool(t)
+	tool := fake.tool
+	tool.Python = filepath.Join(tool.ModuleDirectory, "missing")
+	for _, pinned := range []bool{false, true} {
+		for _, cancelled := range []bool{false, true} {
+			ctx, cancel := context.WithCancel(context.Background())
+			want := CodeToolFailed
+			if cancelled {
+				cancel()
+				want = "CANCELLED"
+			}
+			var doc SetupCheckDocument
+			var err error
+			if pinned {
+				out := filepath.Join(t.TempDir(), "plan.json")
+				doc, err = finishPinnedPlan(ctx, tool, setupEnv(), "qwen3-4b", "Q4_K_M", tool.BaseDirectory, false, out, modelID, nil)
+			} else {
+				doc, err = checkSetupModelWithStackPlan(ctx, tool, setupEnv(), modelID, false)
+			}
+			cancel()
+			if err == nil || errors.Is(err, context.Canceled) != cancelled || doc.OK || doc.Fits ||
+				doc.Code != want || doc.Error == nil || doc.Error.Code != want {
+				t.Errorf("pinned=%t cancelled=%t: got %+v, err=%v, want %s", pinned, cancelled, doc, err, want)
+			}
+		}
+	}
+}
+
+func TestSetupPlanOutput(t *testing.T) {
+	const modelID = "qwen3-4b:Q4_K_M"
+	for _, tc := range []struct {
+		name  string
+		plan  string
+		code  string
+		retry bool
+	}{
+		{"missing", "", "PLAN_FAILED", false},
+		{"malformed", "{", "PLAN_FAILED", false},
+		{"missing ID", `{"llm":{"model":{}}}`, "PLAN_FAILED", false},
+		{"other model", `{"llm":{"model":{"id":"other"}}}`, "MODEL_SUBSTITUTED", false},
+		{"other quant", `{"llm":{"model":{"id":"qwen3-4b","quant":"Q8_0"}}}`, "MODEL_SUBSTITUTED", true},
+		{"match", `{"llm":{"model":{"id":"qwen3-4b","quant":"Q4_K_M"}}}`, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newFakeTool(t)
+			if tc.plan != "" {
+				if err := os.WriteFile(filepath.Join(fake.state, "stack-plan.json"), []byte(tc.plan), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			doc, err := CheckSetupModel(context.Background(), fake.tool, setupEnv(), modelID, false)
+			if err != nil || !doc.OK || doc.Fits != (tc.code == "") || doc.Code != tc.code {
+				t.Fatalf("got %+v, err=%v, want code %q", doc, err, tc.code)
+			}
+			retried := strings.Contains(strings.Join(fake.calls(), "\n"), "--quant")
+			if retried != tc.retry {
+				t.Fatalf("unexpected plan calls: %v", fake.calls())
+			}
+			if tc.code == "PLAN_FAILED" {
+				out := filepath.Join(t.TempDir(), "plan.json")
+				doc, err = finishPinnedPlan(context.Background(), fake.tool, setupEnv(), "qwen3-4b", "Q4_K_M", fake.tool.BaseDirectory, false, out, modelID, nil)
+				if err != nil || !doc.OK || doc.Fits || doc.Code != tc.code {
+					t.Fatalf("pinned plan: got %+v, err=%v, want code %q", doc, err, tc.code)
+				}
+			}
+		})
 	}
 }
 

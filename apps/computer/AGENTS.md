@@ -293,6 +293,10 @@
     `setup-check`, and `prepare` serve pre-enrollment setup. `setup-inspect`
     prefers one `setup inspect --include-models` fork and falls back to
     `setup inspect` plus `library status` plus `stack hardware` on older kits.
+    In the legacy `setup-check` fallback, cancellation or failure to start
+    the planner fails the check even on a `--quant` retry. Missing or
+    malformed plan output reports `PLAN_FAILED`. A plan selecting another
+    model or a different quantization after retry reports `MODEL_SUBSTITUTED`.
     `prepare` downloads and loads under the offline lifecycle lock, waits
     read-only on a pre-existing `operation.sqlite`, never creates that file,
     and refuses with `DAEMON_OWNS_STATE` when `GET /localmodels/owner` reports

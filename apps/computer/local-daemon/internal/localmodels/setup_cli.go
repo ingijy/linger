@@ -221,9 +221,7 @@ func CheckSetupModel(ctx context.Context, tool Tool, environment map[string]stri
 	}
 	status, err := readLibraryStatus(ctx, tool, environment)
 	if ctx.Err() != nil {
-		doc.Code = "CANCELLED"
-		doc.Error = &SetupCLIError{Code: "CANCELLED", Message: "Model check was cancelled."}
-		return doc, ctx.Err()
+		return setupPlanFailure(ctx, modelID, ctx.Err())
 	}
 	if err == nil && isLibraryStatusDocument(status) {
 		if checked, decided := checkFromLibraryStatus(modelID, status); decided {
@@ -344,36 +342,37 @@ func checkFromLibraryStatus(modelID string, status map[string]any) (SetupCheckDo
 	return doc, true
 }
 
+func setupPlanFailure(ctx context.Context, modelID string, err error) (SetupCheckDocument, error) {
+	doc := SetupCheckDocument{Schema: setupCheckSchema, Library: modelID, Code: CodeToolFailed}
+	message := "Could not price the local model."
+	if ctx.Err() != nil {
+		doc.Code = "CANCELLED"
+		message = "Model check was cancelled."
+		err = ctx.Err()
+	}
+	doc.Error = &SetupCLIError{Code: doc.Code, Message: message}
+	return doc, err
+}
+
 func checkSetupModelWithStackPlan(ctx context.Context, tool Tool, environment map[string]string, modelID string, shareGPU bool) (SetupCheckDocument, error) {
 	doc := SetupCheckDocument{Schema: setupCheckSchema, Library: modelID}
 	id, quant := splitModelID(modelID)
 	dir, err := os.MkdirTemp("", "linger-model-check-")
 	if err != nil {
-		doc.Code = CodeToolFailed
-		doc.Error = &SetupCLIError{Code: CodeToolFailed, Message: "Could not price the local model."}
-		return doc, err
+		return setupPlanFailure(ctx, modelID, err)
 	}
 	defer func() { _ = os.RemoveAll(dir) }()
 	out := filepath.Join(dir, "plan.json")
 	first, ferr := runStackPlan(ctx, tool, environment, id, "", tool.BaseDirectory, shareGPU, out)
-	if ferr != nil {
-		doc.Code = CodeToolFailed
-		doc.Error = &SetupCLIError{Code: CodeToolFailed, Message: "Could not price the local model."}
-		return doc, ferr
+	if ferr != nil || ctx.Err() != nil {
+		return setupPlanFailure(ctx, modelID, ferr)
 	}
 	if first.exitCode == 0 {
-		raw, readErr := os.ReadFile(out)
-		state := inspectPlan(raw, id, quant)
-		if readErr != nil || state == "id_mismatch" {
-			doc.Fits = false
-			doc.Code = "MODEL_SUBSTITUTED"
-			doc.OK = true
-			return doc, nil
-		}
-		if state == "quant_mismatch" {
+		checked, quantMismatch := readSetupPlan(modelID, out)
+		if quantMismatch {
 			return finishPinnedPlan(ctx, tool, environment, id, quant, tool.BaseDirectory, shareGPU, out, modelID, nil)
 		}
-		return checkFromPlan(modelID, raw), nil
+		return checked, nil
 	}
 	firstCode := planErrorCode(first.stdout)
 	if quant != "" && (firstCode == "MEMORY_INSUFFICIENT" || firstCode == "DISK_INSUFFICIENT") {
@@ -568,24 +567,6 @@ func runStackPlan(ctx context.Context, tool Tool, environment map[string]string,
 	return runTool(ctx, tool, environment, args)
 }
 
-func inspectPlan(raw []byte, id, quant string) string {
-	var doc map[string]any
-	if json.Unmarshal(raw, &doc) != nil {
-		return "id_mismatch"
-	}
-	llm, _ := doc["llm"].(map[string]any)
-	model, _ := llm["model"].(map[string]any)
-	gotID, _ := model["id"].(string)
-	if gotID != id {
-		return "id_mismatch"
-	}
-	gotQuant, _ := model["quant"].(string)
-	if quant != "" && gotQuant != quant {
-		return "quant_mismatch"
-	}
-	return "match"
-}
-
 func planErrorCode(stdout []byte) string {
 	var doc map[string]any
 	if json.Unmarshal(bytes.TrimSpace(stdout), &doc) != nil {
@@ -627,10 +608,8 @@ func finishPinnedPlan(ctx context.Context, tool Tool, environment map[string]str
 		return doc, nil
 	}
 	pinned, err := runStackPlan(ctx, tool, environment, id, quant, baseDir, shareGPU, out)
-	if err != nil {
-		doc.Fits = false
-		doc.Code = CodeToolFailed
-		return doc, nil
+	if err != nil || ctx.Err() != nil {
+		return setupPlanFailure(ctx, modelID, err)
 	}
 	if pinned.exitCode != 0 {
 		code := planErrorCode(pinned.stdout)
@@ -649,23 +628,38 @@ func finishPinnedPlan(ctx context.Context, tool Tool, environment map[string]str
 		doc.Code = code
 		return doc, nil
 	}
-	raw, readErr := os.ReadFile(out)
-	if readErr != nil || inspectPlan(raw, id, quant) != "match" {
-		doc.Fits = false
-		doc.Code = "MODEL_SUBSTITUTED"
-		return doc, nil
-	}
-	return checkFromPlan(modelID, raw), nil
+	checked, _ := readSetupPlan(modelID, out)
+	return checked, nil
 }
 
-func checkFromPlan(modelID string, raw []byte) SetupCheckDocument {
-	doc := SetupCheckDocument{Schema: setupCheckSchema, Library: modelID, OK: true, Fits: true}
+// Only a plan for the requested model with a different quantization
+// warrants retrying a successful unpinned command with --quant.
+func readSetupPlan(modelID, out string) (doc SetupCheckDocument, quantMismatch bool) {
+	doc = SetupCheckDocument{Schema: setupCheckSchema, Library: modelID, OK: true}
+	raw, err := os.ReadFile(out)
 	var plan map[string]any
-	if json.Unmarshal(raw, &plan) != nil {
-		doc.Fits = false
+	if err != nil || json.Unmarshal(raw, &plan) != nil {
 		doc.Code = "PLAN_FAILED"
-		return doc
+		return doc, false
 	}
+	llm, _ := plan["llm"].(map[string]any)
+	model, _ := llm["model"].(map[string]any)
+	gotID, _ := model["id"].(string)
+	if strings.TrimSpace(gotID) == "" {
+		doc.Code = "PLAN_FAILED"
+		return doc, false
+	}
+	id, quant := splitModelID(modelID)
+	gotQuant, _ := model["quant"].(string)
+	if gotID != id {
+		doc.Code = "MODEL_SUBSTITUTED"
+		return doc, false
+	}
+	if quant != "" && gotQuant != quant {
+		doc.Code = "MODEL_SUBSTITUTED"
+		return doc, true
+	}
+	doc.Fits = true
 	budget, _ := plan["budget"].(map[string]any)
 	doc.MemoryBytes = nonNegInt(budget["ram_needed_bytes"])
 	doc.RamAvailableBytes = nonNegInt(budget["ram_available_bytes"])
@@ -676,7 +670,7 @@ func checkFromPlan(modelID string, raw []byte) SetupCheckDocument {
 		doc.Fits = false
 		doc.Code = "DISK_INSUFFICIENT"
 	}
-	return doc
+	return doc, false
 }
 
 func nonNegInt(value any) *int64 {
