@@ -1,4 +1,4 @@
-name: Check the optional native Codex test
+name: Verify 3-OS scorecards
 
 on:
   push:
@@ -9,27 +9,80 @@ permissions:
 
 env:
   BASE: 3d216230219f17a85984cb6fbbc70405b3dc19f9
+  CANDIDATE: e07c780dfadbf1acdb8da2bffe79f82516195239
+  BENCH: apps/computer/benchmarks/real-app-eval
 
 jobs:
-  native-compat:
+  repository:
     if: github.repository == 'ingijy/linger'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: 7a0d553df64e059529077490bfc95988f96b1e4b
+          ref: e07c780dfadbf1acdb8da2bffe79f82516195239
           fetch-depth: 0
           persist-credentials: false
-      - uses: ./.github/actions/setup
-      - uses: ./.github/actions/native-runtimes
-        id: codex
-        with:
-          codex: latest
-      - name: Exercise the normally skipped test against the loopback stub
-        env:
-          LINGER_CODEX_COMPAT_EXECUTABLE: ${{ steps.codex.outputs.codex-executable }}
+      - name: Confirm candidate and target
         run: |
-          test -x "$LINGER_CODEX_COMPAT_EXECUTABLE"
-          "$LINGER_CODEX_COMPAT_EXECUTABLE" --version
-          pnpm --filter @linger/computer exec vitest run --config vitest.config.ts tests/codex-native-compat.test.ts
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          git merge-base --is-ancestor "$BASE" HEAD
+          git diff --stat "$BASE" HEAD
+          git diff --check "$BASE" HEAD
+      - uses: ./.github/actions/setup
+        id: tools
+      - name: Confirm pinned tools and check formatting
+        run: |
+          node --version
+          pnpm --version
+          go version
+          while read -r file; do
+            pnpm exec prettier "$file" | diff -u "$file" - || exit 1
+          done < <(git diff --name-only "$BASE" HEAD)
+      - name: Run real-app evaluation tests
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        run: node --test "$BENCH/test_real_app_eval.mjs"
+      - name: Run repository gate
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        run: make check-repository-gate BASE="$BASE"
+      - name: Check the Computer app and its tests
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        run: |
+          pnpm --filter @linger/computer typecheck
+          pnpm --filter @linger/computer lint
+          bash "$PWD/apps/computer/run-test.sh" pnpm --filter @linger/computer test
+
+  replay:
+    if: github.repository == 'ingijy/linger'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - name: Check the benchmark tree and run the new regression
+        run: |
+          node --version
+          git diff --exit-code "$CANDIDATE" HEAD -- "$BENCH"
+          node --test --test-name-pattern="3-OS scoring" "$BENCH/test_real_app_eval.mjs"
+      - name: Exercise the original dry-run entry points
+        env:
+          LINGER_EVAL_OUT_DIR: ${{ runner.temp }}/linger-plans
+        run: |
+          node "$BENCH/runners/run_3os.mjs" --dry-run --runtime small-model --suites ALL --rounds 5
+          node "$BENCH/runners/run_3os.mjs" --dry-run --runtime codex --suites ALL --rounds 5
+      - name: Compare the base and the candidate using offline trials and local subprocesses
+        if: ${{ !cancelled() }}
+        run: node .ci-check/verify-3os.mjs

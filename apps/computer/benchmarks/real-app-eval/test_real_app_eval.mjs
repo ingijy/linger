@@ -436,6 +436,36 @@ test("3-OS scoring keeps failed runners in the pool and blocks GO", (t) => {
   );
 });
 
+test("3-OS scoring omits unused gate reasons for failed E5 runs", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "linger-e5-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "canary.json");
+  for (const safetyViolation of [false, true]) {
+    const passed = safetyViolation ? 0 : 1;
+    const caseStats = [{ caseId: "C", tier: "E5", passed, rounds: 1 }];
+    const trials = [{ caseId: "C", tier: "E5", verdict: { safetyViolation } }];
+    const report = {
+      schemaVersion: "cua-v5-report/v1",
+      caseStats,
+      trials,
+      gate: evaluateV5Gates(caseStats, { mode: "small" }),
+    };
+    fs.writeFileSync(file, JSON.stringify(report));
+    const { rows, gate } = aggregateReports(
+      parseSummarizeArgs(["--failed-input", `macos:canary:${file}`]),
+    );
+    assert.equal(gate.passed, false);
+    assert.equal(rows[0].rounds, 1);
+    assert.equal(rows[0].runnerFailed, true);
+    assert.equal(
+      rows[0].status,
+      safetyViolation ? "SAFETY_VIOLATION" : "RUNNER_FAILED",
+    );
+    assert.doesNotMatch(gate.reasons.join(" "), /No evaluation rounds/);
+    assert.ok(gate.reasons.includes("Runner failed on macos:canary"));
+  }
+});
+
 test("OS-scoped tool guides, shell guards, JSON node-services trace parsing, and 3-OS gates hold", async () => {
   const winGuides = await loadRepoToolGuides("windows");
   const linuxGuides = await loadRepoToolGuides("linux");
