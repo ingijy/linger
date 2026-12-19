@@ -409,7 +409,7 @@ function summarizeReportGroup(entry) {
       effectiveTotals.rounds,
     );
     return {
-      runnerGate: entry.runnerFailed ? first.gate : null,
+      runnerGate: entry.runnerFailed && !isObservationalE5 ? first.gate : null,
       rows: [
         {
           platform: first.meta?.platform || entry.platform,
