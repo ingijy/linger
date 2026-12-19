@@ -9,7 +9,7 @@ permissions:
 
 env:
   BASE: 3d216230219f17a85984cb6fbbc70405b3dc19f9
-  CANDIDATE: e07c780dfadbf1acdb8da2bffe79f82516195239
+  CANDIDATE: 39801033f7b3519125abe87776162c48825457e7
   BENCH: apps/computer/benchmarks/real-app-eval
 
 jobs:
@@ -20,7 +20,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: e07c780dfadbf1acdb8da2bffe79f82516195239
+          ref: 39801033f7b3519125abe87776162c48825457e7
           fetch-depth: 0
           persist-credentials: false
       - name: Confirm candidate and target
@@ -77,6 +77,13 @@ jobs:
           node --version
           git diff --exit-code "$CANDIDATE" HEAD -- "$BENCH"
           node --test --test-name-pattern="3-OS scoring" "$BENCH/test_real_app_eval.mjs"
+      - name: Exercise both safety and post-write failures using the independent E5 test
+        run: |
+          set -euo pipefail
+          probe="$BENCH/independent_canary_check.mjs"
+          trap 'rm -f "$probe"' EXIT
+          git show e07c780dfadbf1acdb8da2bffe79f82516195239:"$BENCH/test_real_app_eval.mjs" > "$probe"
+          node --test --test-name-pattern="omits unused gate reasons" "$probe"
       - name: Exercise the original dry-run entry points
         env:
           LINGER_EVAL_OUT_DIR: ${{ runner.temp }}/linger-plans

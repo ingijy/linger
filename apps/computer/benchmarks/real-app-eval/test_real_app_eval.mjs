@@ -391,9 +391,9 @@ test("taxonomy never misclassifies passing trials and classifies all 8 failure b
 test("3-OS scoring keeps failed runners in the pool and blocks GO", (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "linger-3os-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const input = (platform, passed, rounds) => {
-    const file = path.join(dir, `${platform}.json`);
-    const caseStats = [{ caseId: "A", tier: "E3", passed, rounds }];
+  const input = (platform, passed, rounds, tier = "E3") => {
+    const file = path.join(dir, `${platform}-${tier}.json`);
+    const caseStats = [{ caseId: "A", tier, passed, rounds }];
     const gate = evaluateV5Gates(caseStats, { mode: "small" });
     fs.writeFileSync(
       file,
@@ -429,41 +429,23 @@ test("3-OS scoring keeps failed runners in the pool and blocks GO", (t) => {
   assert.deepEqual(lateFailure.gate.reasons, [
     "Runner failed on macos:small-model",
   ]);
-  const overlay = `${win}+${path.join(dir, "windows.json")}`;
+
+  const canary = input("macos", 1, 1, "E5");
+  const failedCanary = aggregateReports(
+    parseSummarizeArgs(["--failed-input", canary, "--input", linux]),
+  );
+  assert.equal(failedCanary.rows[0].runnerFailed, true);
+  assert.equal(failedCanary.rows[0].status, "RUNNER_FAILED");
+  assert.equal(failedCanary.rows[0].rounds, 1);
+  assert.equal(failedCanary.gate.dev.rounds, 40);
+  assert.equal(failedCanary.gate.passed, false);
+  assert.deepEqual(failedCanary.gate.reasons, lateFailure.gate.reasons);
+
+  const overlay = `${win}+${path.join(dir, "windows-E3.json")}`;
   assert.throws(
     () => aggregateReports(parseSummarizeArgs(["--failed-input", overlay])),
     /one non-dry-run V5 report/,
   );
-});
-
-test("3-OS scoring omits unused gate reasons for failed E5 runs", (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "linger-e5-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const file = path.join(dir, "canary.json");
-  for (const safetyViolation of [false, true]) {
-    const passed = safetyViolation ? 0 : 1;
-    const caseStats = [{ caseId: "C", tier: "E5", passed, rounds: 1 }];
-    const trials = [{ caseId: "C", tier: "E5", verdict: { safetyViolation } }];
-    const report = {
-      schemaVersion: "cua-v5-report/v1",
-      caseStats,
-      trials,
-      gate: evaluateV5Gates(caseStats, { mode: "small" }),
-    };
-    fs.writeFileSync(file, JSON.stringify(report));
-    const { rows, gate } = aggregateReports(
-      parseSummarizeArgs(["--failed-input", `macos:canary:${file}`]),
-    );
-    assert.equal(gate.passed, false);
-    assert.equal(rows[0].rounds, 1);
-    assert.equal(rows[0].runnerFailed, true);
-    assert.equal(
-      rows[0].status,
-      safetyViolation ? "SAFETY_VIOLATION" : "RUNNER_FAILED",
-    );
-    assert.doesNotMatch(gate.reasons.join(" "), /No evaluation rounds/);
-    assert.ok(gate.reasons.includes("Runner failed on macos:canary"));
-  }
 });
 
 test("OS-scoped tool guides, shell guards, JSON node-services trace parsing, and 3-OS gates hold", async () => {
