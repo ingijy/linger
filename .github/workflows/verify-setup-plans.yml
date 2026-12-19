@@ -1,20 +1,33 @@
-name: Check Linux daemon with workspace dependencies
+name: Compare setup-check CLI results
 on:
   push:
     branches: [verify/setup-plan-failures]
 permissions:
   contents: read
+env:
+  BASE: 3d216230219f17a85984cb6fbbc70405b3dc19f9
+  CANDIDATE: a33dc4ffe3ab04d46b1cbe31c1733690d25728ad
 jobs:
-  linux:
+  cli:
     if: github.repository == 'ingijy/linger'
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: a33dc4ffe3ab04d46b1cbe31c1733690d25728ad
           fetch-depth: 0
           persist-credentials: false
-      - uses: ./.github/actions/setup
-      - name: Check the Go daemon and Python tests
-        run: make check-computer-go
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: apps/computer/local-daemon/go.mod
+          cache: false
+      - name: Compile the unmodified daemon and the candidate
+        run: |
+          cp .ci-check/cli-check.py "$RUNNER_TEMP/cli-check.py"
+          for state in BASE CANDIDATE; do
+            git checkout --detach "${!state}"
+            test "$(git rev-parse HEAD)" = "${!state}"
+            (cd apps/computer/local-daemon && go build -o "$RUNNER_TEMP/$state" ./cmd/linger-computer-daemon)
+          done
+      - name: Check CLI exit status and setup-check JSON on nine cases
+        run: python3 "$RUNNER_TEMP/cli-check.py" "$RUNNER_TEMP/BASE" "$RUNNER_TEMP/CANDIDATE"

@@ -55,8 +55,8 @@ def check(binary, scenario):
                                 env={"HOME":str(work/"home"), "PATH":os.environ["PATH"]})
         doc = json.loads(result.stdout)
         attempts = (work / "attempts").read_text().splitlines()
-        assert attempts == (["first"] if scenario in ("empty-first","malformed","match","substitute")
-                            else ["first","pinned"]), (scenario, attempts)
+        assert attempts == (["first"] if scenario in ("kit-offline","empty-first","malformed","match","substitute")
+                            else ["first","pinned"]), (scenario, attempts, doc, result.returncode)
         assert doc["schema"] == "linger.localmodels-setup-check/v1"
         assert doc["library"] == "qwen3-4b:Q4_K_M"
         return (result.returncode, doc["ok"], doc["fits"], doc.get("code",""), doc.get("error",{}).get("code",""))
@@ -65,7 +65,7 @@ for kind in ("kit-offline","empty-first","empty-retry","malformed","match","retr
     before, after = (check(str(Path(binary).resolve()),kind) for binary in sys.argv[1:])
     print(f"{kind:19} before={before} after={after}", flush=True)
     if kind == "kit-offline":
-        assert before[:3] == (0, True, False) and before[3] and not before[4]
+        assert before == (0, True, False, "TOOL_FAILED", "")
         assert after == (1, False, False, before[3], before[3])
     elif kind in ("empty-first","empty-retry","malformed"):
         assert before == (0, True, False, "MODEL_SUBSTITUTED", "")
