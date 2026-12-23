@@ -75,6 +75,13 @@ python3 apps/computer/benchmarks/ui-benchmark/tier2/suite3os.py grade win-local-
 python3 apps/computer/benchmarks/ui-benchmark/tier2/suite3os.py report /tmp/t2 --candidate linger --reference codex --os windows --rounds 3 --markdown
 ```
 
+Tier 2 reports select only the requested platform, even when different hosts
+share an output directory. Keep cached grades in their original
+`<arm>/<os>/<case>/r<N>` directories. Standalone grades elsewhere need an
+`os` tag or their original `trial.json` or `ready.json` with platform metadata.
+An unidentifiable grade, or conflicting tags that include the requested OS,
+stop the report and identify the file; restore its original metadata before retrying.
+
 ### Tier 3: Complex Community-Inspired CUA Suite (`linger-tier3-hard-v1`)
 
 Four self-hosted, deterministic, black-box-graded tasks targeting real-world failure modes from **WorkArena++ / Online-Mind2Web**, **ScreenSpot-Pro / VisualWebArena**, **OSWorld 2.0**, and **WindowsAgentArena**:
