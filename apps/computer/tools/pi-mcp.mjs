@@ -715,6 +715,7 @@ function uiExecCodeSignature(input) {
 const REPEAT_LOOP_WARN_THRESHOLD = 3;
 const REPEAT_LOOP_BLOCK_THRESHOLD = 5;
 const REPEAT_LOOP_MAX_PERIOD = 3;
+const REPEAT_LOOP_BLOCKED_TURNS = 2;
 const REPEAT_LOOP_HISTORY =
   REPEAT_LOOP_MAX_PERIOD * (REPEAT_LOOP_BLOCK_THRESHOLD + 1);
 
@@ -754,6 +755,12 @@ function repeatLoopCall(event) {
     input = { ...input, command: input.command.slice(PIPEFAIL_PREFIX.length) };
   }
   return `${event.toolName}\0${stableJson(input)}`;
+}
+
+function readRegion(event) {
+  return event.toolName === "read" && typeof event.input?.path === "string"
+    ? stableJson([event.input.path, Math.max(1, event.input.offset ?? 1)])
+    : undefined;
 }
 
 function repeatLoopResult(event) {
@@ -811,6 +818,9 @@ class FailureLoopTracker {
   #uiConsecutiveErrors = 0;
   #repeatHistory = [];
   #repeatWarned = false;
+  #pendingReads = new Map();
+  #repeatLock;
+  stopped = false;
 
   reset() {
     this.#streakSignature = "";
@@ -818,10 +828,102 @@ class FailureLoopTracker {
     this.#uiConsecutiveErrors = 0;
     this.#repeatHistory = [];
     this.#repeatWarned = false;
+    this.#pendingReads = new Map();
+    this.#repeatLock = undefined;
+    this.stopped = false;
   }
 
   beforeToolCall(event) {
-    return this.#blockFailureLoop(event) ?? this.#blockRepeatLoop(event);
+    // Count actual blocks after Pi has prepared and validated the arguments.
+    // Keep the shell guard's more specific advice if both guards match.
+    const failure = this.#blockFailureLoop(event);
+    const repeat = this.#blockRepeatLoop(event);
+    if (!repeat) return failure;
+    this.#repeatLock.blocked++;
+    // Pi ends a batch only if *all* its calls return terminate.
+    return this.#repeatLock.turns >= REPEAT_LOOP_BLOCKED_TURNS
+      ? { ...(failure ?? repeat), terminate: true }
+      : (failure ?? repeat);
+  }
+
+  onToolStart(event) {
+    // Pi admits parallel calls in request order. Reassemble only short
+    // read-only cycles. Sorting across a write can turn stale reads into
+    // apparent observations of the updated file. Fall back to completion
+    // order for mixed or larger batches and ambiguous IDs.
+    if (event.parentToolCallId !== undefined || !this.#pendingReads) return;
+    const reads = this.#pendingReads;
+    if (
+      event.toolName !== "read" ||
+      reads.size >= REPEAT_LOOP_MAX_PERIOD ||
+      reads.has(event.toolCallId)
+    ) {
+      this.#pendingReads = undefined;
+    } else {
+      reads.set(event.toolCallId, undefined);
+    }
+  }
+
+  onTurnEnd(event) {
+    this.#pendingReads = new Map();
+    this.stopped = false;
+    const lock = this.#repeatLock;
+    if (!lock) return;
+
+    // Blocked calls have no tool_result hook. Every other call must have
+    // actually read unchanged data from the locked round. A single new
+    // result, error or missing execution releases the whole lock.
+    const count = lock.blocked + lock.probes.length;
+    if (
+      event.outcome === "error" ||
+      event.outcome === "aborted" ||
+      !count ||
+      count !== event.toolResults?.length ||
+      count !==
+        event.message.content.filter((part) => part.type === "toolCall").length
+    ) {
+      this.#repeatLock = undefined;
+      return;
+    }
+    this.stopped =
+      !lock.probes.length && lock.turns >= REPEAT_LOOP_BLOCKED_TURNS;
+    lock.turns++;
+    lock.blocked = 0;
+    if (lock.probes.length) {
+      // Change the lock only at the boundary, never in completion order.
+      // Restore the cycle even if a wide batch evicted it from history.
+      for (const region of lock.probes) lock.regions.add(region);
+      lock.probes.length = 0;
+      this.#repeatHistory = lock.history.slice();
+      this.#repeatWarned = true;
+      return;
+    }
+    if (!this.stopped) return;
+
+    // Keep the raw trace, but omit the entire terminal batch as a unit.
+    const resultIds = event.toolResultEntryIds;
+    if (
+      !event.messageEntryId ||
+      !Array.isArray(resultIds) ||
+      resultIds.length !== count
+    )
+      return;
+    const ids = [event.messageEntryId, ...resultIds];
+    if (
+      !ids.every((id) => typeof id === "string" && id.length > 0) ||
+      new Set(ids).size !== ids.length
+    )
+      return;
+    return {
+      entries: [
+        ...(Array.isArray(event?.entries) ? event.entries : []),
+        ...ids.map((targetId) => ({
+          type: "context_edit",
+          targetId,
+          replacement: null,
+        })),
+      ],
+    };
   }
 
   onToolResult(event) {
@@ -842,20 +944,33 @@ class FailureLoopTracker {
 
   #blockRepeatLoop(event) {
     if (!repeatLoopWatches(event)) return undefined;
+    // A changed limit was already allowed once to check for new content.
+    // The unchanged probe does not buy another read of this locked region.
+    if (this.#repeatLock?.regions.has(readRegion(event))) {
+      return {
+        block: true,
+        reason:
+          "[Linger loop guard] Blocked: a different read limit returned the same data at this position. Use the result you have, change approach, or stop and explain the blocker to the user.",
+      };
+    }
     const history = this.#repeatHistory;
     const { period, rounds } = repeatLoopOf(history);
     // Any call of the round is blocked, not only the one that would start
     // the next: with the first blocked, running the others would break the
     // pattern in the history and let the loop start again.
+    if (rounds < REPEAT_LOOP_BLOCK_THRESHOLD) return undefined;
+    const round = history.slice(-period);
     const call = repeatLoopCall(event);
-    if (
-      rounds < REPEAT_LOOP_BLOCK_THRESHOLD ||
-      !history
-        .slice(history.length - period)
-        .some((entry) => entry.call === call)
-    ) {
-      return undefined;
-    }
+    if (!round.some((entry) => entry.call === call)) return undefined;
+    // Start tracking at the first block, even in a mixed batch.
+    this.#repeatLock ??= {
+      history: history.slice(),
+      round,
+      regions: new Set(),
+      probes: [],
+      turns: 0,
+      blocked: 0,
+    };
     return {
       block: true,
       reason:
@@ -873,8 +988,30 @@ class FailureLoopTracker {
     }
     const call = repeatLoopCall(event);
     const history = this.#repeatHistory;
-    history.push({ call, key: `${call}\0${repeatLoopResult(event)}` });
-    if (history.length > REPEAT_LOOP_HISTORY) history.shift();
+    const result = repeatLoopResult(event);
+    const region = event.isError ? undefined : readRegion(event);
+    const lock = this.#repeatLock;
+    if (
+      region &&
+      lock?.round.findLast((entry) => entry.region === region)?.result ===
+        result
+    ) {
+      lock.probes.push(region);
+    }
+    const entry = { call, key: `${call}\0${result}`, region, result };
+    const reads = this.#pendingReads;
+    if (reads?.has(event.toolCallId)) {
+      reads.set(event.toolCallId, entry);
+      const batch = [...reads.values()];
+      if (batch.includes(undefined)) return undefined;
+      history.push(...batch);
+      reads.clear();
+    } else {
+      history.push(entry);
+    }
+    if (history.length > REPEAT_LOOP_HISTORY) {
+      history.splice(0, history.length - REPEAT_LOOP_HISTORY);
+    }
     const { period, rounds } = repeatLoopOf(history);
     if (rounds < REPEAT_LOOP_WARN_THRESHOLD) {
       this.#repeatWarned = false;
@@ -3640,7 +3777,7 @@ export function autoCompactionInstructions(customInstructions, contextWindow) {
  */
 export function registerCompactionGuard(
   pi,
-  { compactFn = compact, sleepFn, retryDelayMs } = {},
+  { compactFn = compact, sleepFn, retryDelayMs, failureLoop } = {},
 ) {
   if (typeof pi?.on !== "function") {
     return false;
@@ -3667,6 +3804,11 @@ export function registerCompactionGuard(
     pendingPreRunOverflow = null;
     if (event?.reason === "manual") {
       return undefined;
+    }
+    // Omitting the terminal batch can trigger a threshold re-estimate.
+    // Don't spend another inference summarizing a Run that just failed.
+    if (runPhase === "post_run" && failureLoop?.stopped) {
+      return { cancel: true };
     }
     const preparation = event?.preparation
       ? carryManagedCompactionFileOps(event.preparation, event.branchEntries)
@@ -4087,7 +4229,8 @@ export default async function managedExtension(
   const warmupRequest = parseWarmupRequest(warmupEnvRaw);
   registerProviderRequestTelemetry(pi);
   registerKvCacheTelemetry(pi);
-  registerCompactionGuard(pi);
+  const failureLoop = createFailureLoopTracker();
+  registerCompactionGuard(pi, { failureLoop });
   let descriptor;
   if (!warmupRequest && prefillProgressEnvRaw) {
     try {
@@ -4113,7 +4256,6 @@ export default async function managedExtension(
     registerUiObservationMasking(pi, { hookOut: uiMaskHooks });
     registerThinkingBudgetGears(pi);
   }
-  const failureLoop = createFailureLoopTracker();
   let cachedPowerShell51;
   const isPowerShell51 = () => {
     if (cachedPowerShell51 === undefined) {
@@ -4137,6 +4279,7 @@ export default async function managedExtension(
       failureLoop.beforeToolCall(event) ??
       (await reviewToolCall(event, ctx.ui, ctx.signal));
     if (blocked) return blocked;
+    failureLoop.onToolStart(event);
     enablePipefail(event);
     uiMaskHooks.onToolCall?.(event);
     return undefined;
@@ -4145,6 +4288,19 @@ export default async function managedExtension(
   if (!warmupRequest) {
     registerSmallWindowToolOutputGuard(pi);
   }
+  // Pi delivers steers without firing before_agent_start.
+  pi.on("message_end", ({ message }) => {
+    if (message?.role === "user") failureLoop.reset();
+  });
+  pi.on("turn_end", (event) => failureLoop.onTurnEnd(event));
+  pi.on("agent_settled", (event, ctx) => {
+    // terminate leaves stopReason as toolUse. Only signal a failure after
+    // Pi has drained any queued user input, before the RPC settlement frame.
+    if (failureLoop.stopped && !event.aborted) {
+      ctx?.ui?.setStatus?.("linger.repeat_loop", "blocked");
+    }
+    failureLoop.reset();
+  });
   if (process.env.LINGER_PI_MANAGED_MCP_CONFIG) {
     if (
       typeof createToolSearchExtension === "function" &&

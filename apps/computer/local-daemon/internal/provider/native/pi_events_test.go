@@ -963,6 +963,57 @@ func TestPiMessageDiagnosticsExtractionAndTurnPropagation(t *testing.T) {
 	})
 }
 
+func TestPiBlockedRepeatBatchFailsWithoutPublishingPartialOutput(t *testing.T) {
+	turn := newTestPiTurn(t)
+	if err := turn.proc.bind(turn); err != nil {
+		t.Fatal(err)
+	}
+	defer turn.proc.unbind(turn)
+	now := time.Now()
+	turn.apply(piAssistantEndFrame(t, "toolUse", "", []any{
+		map[string]any{"type": "text", "text": "Trying again"},
+		map[string]any{"type": "toolCall", "name": "read", "id": "retry"},
+	}, 6), now)
+	turn.proc.answerDialog([]byte(`{"type":"extension_ui_request","id":"guard","method":"setStatus","statusKey":"linger.repeat_loop","statusText":"blocked"}`))
+	if turn.failure == "" || turn.output != "" {
+		t.Fatalf("unexpected repeat-loop outcome before settlement: failure=%q output=%q", turn.failure, turn.output)
+	}
+	turn.markSettled(false)
+	status, failure := turn.settledStatus(false)
+	outcome := turn.outcomeFor(now, status, failure)
+	if status != statusFailed || !strings.Contains(outcome.PublicDetail, "loop guard") || outcome.Output != "" || len(outcome.Usage) != 1 {
+		t.Fatalf("unexpected repeat-loop outcome: %+v", outcome)
+	}
+}
+
+func TestPiIgnoresStrayRepeatLoopStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name, stopReason string
+		settled          bool
+	}{
+		{"final reply", "stop", false},
+		{"already settled tool turn", "toolUse", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			turn := newTestPiTurn(t)
+			if err := turn.proc.bind(turn); err != nil {
+				t.Fatal(err)
+			}
+			defer turn.proc.unbind(turn)
+			turn.apply(piAssistantEndFrame(t, tc.stopReason, "", []any{
+				map[string]any{"type": "text", "text": "Keep this output"},
+			}, 6), time.Now())
+			if tc.settled {
+				turn.markSettled(false)
+			}
+			turn.proc.answerDialog([]byte(`{"type":"extension_ui_request","id":"late","method":"setStatus","statusKey":"linger.repeat_loop","statusText":"blocked"}`))
+			if turn.failure != "" || turn.output != "Keep this output" {
+				t.Fatalf("stray status changed result: failure=%q output=%q", turn.failure, turn.output)
+			}
+		})
+	}
+}
+
 func TestPiCompactionFailureStatusHandoff(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 

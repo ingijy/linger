@@ -1580,15 +1580,28 @@ heredoc (`internal/permission/shell_text.go`). Named variables such as `"$id"`,
   `MCP_UI_TOTAL_BLOCK_THRESHOLD = 6`), and blocks after 2 consecutive guard
   failures (`UI_NO_ACTION` / `UI_LOOP_GUARD`,
   `MCP_UI_GUARD_BLOCK_THRESHOLD = 2`) so repeated failing retries stop early.
-  The same guard also stops a Run that keeps making the same calls of Pi's own
-  tools and getting the same results, failing or not: when the last one, two or
-  three calls (tool and input) have come round with identical results 3 times
-  it adds one warning to the result, and after 5 rounds it blocks every call
-  of that round until the Run does something else (`REPEAT_LOOP_WARN_THRESHOLD = 3`,
-  `REPEAT_LOOP_BLOCK_THRESHOLD = 5`, `REPEAT_LOOP_MAX_PERIOD = 3`). A changed
-  input or result ends the count. `mcp__*` calls are not counted and start the
-  count over, since a UI or browser call can move something and still read the
-  same; calls made by a script (`parentToolCallId`) are ignored.
+  Pi's repeat guard tracks cycles of one to three top-level tool calls with
+  identical inputs and results, including failures. It warns once after three
+  rounds and blocks each call in the cycle after five
+  (`REPEAT_LOOP_WARN_THRESHOLD = 3`, `REPEAT_LOOP_BLOCK_THRESHOLD = 5`,
+  `REPEAT_LOOP_MAX_PERIOD = 3`). A top-level `mcp__*` call resets the cycle
+  because a UI action may change state without changing its output. Calls
+  made by a script (`parentToolCallId`) are ignored.
+
+  From the first block, changing or omitting a `read` limit can still reveal
+  new data. If every unblocked call in the batch successfully rereads the
+  same data at a path and offset in the cycle, those regions stay blocked
+  across limits. The batch counts as one turn without progress, just like
+  a fully blocked batch. A new region, changed data, a read error or other
+  work releases the lock for the whole batch. User input resets the guard.
+
+  After two such turns without progress, the next fully repeat-blocked
+  batch ends the Run. Pi keeps its `toolUse` stop reason and the raw trace,
+  omits the terminal batch from future context and skips automatic post-run
+  compaction. At settlement the extension signals `linger.repeat_loop` so the
+  Daemon reports a non-retryable failure. The separate shell and UI failure
+  guards alone do not trigger this stop.
+
   An automatic compaction (`threshold` or `overflow`) carries no instructions
   from Pi, so `pi-mcp.mjs` gives it the keep requirements an idle compaction
   gets from the Agent Service (`AUTO_COMPACTION_KEEP_INSTRUCTIONS`, the same
@@ -1686,6 +1699,7 @@ heredoc (`internal/permission/shell_text.go`). Named variables such as `"$id"`,
   an aborted turn to `context_too_long` / `contextWindowExceeded` when
   `abortRequested: true` (while caller cancellation still takes precedence and
   clean replies are preserved).
+
 - Antigravity runs the same `permission.ShellTextRewritten` check inside its
   managed `PreToolUse` hook for `run_command` (except on Windows, where shells
   are PowerShell), returning `{"decision":"deny","reason":...}` so the model
